@@ -1,0 +1,295 @@
+import os, random
+import numpy as np
+import matplotlib.pyplot as plt
+import imageio.v2 as imageio
+from new_env import NewCrisprEnv
+
+def detect_action_arrow_mapping(env):
+    S = env.R * env.C
+    mid = S // 2
+    candidates = [mid] + [i for i in range(S) if i != mid]
+    sym = {'up':"↑", 'down':"↓", 'left':"←", 'right':"→", 'cut':"X", 'stay':"."}
+    for s in candidates:
+        try:
+            if s == env.terminal_state():
+                continue
+            mapping = {}
+            r,c = env.s_to_rc(s)
+            for a in range(env.actions()):
+                outs = env.step(s, a)
+                probs = {}
+                for (ns, p, _) in outs:
+                    probs[ns] = probs.get(ns, 0.0) + p
+                ns_mode = max(probs.items(), key=lambda x: x[1])[0]
+                if ns_mode == s:
+                    mapping[a] = 'cut' if a == 4 else 'stay'
+                else:
+                    r2,c2 = env.s_to_rc(ns_mode)
+                    dr, dc = r2 - r, c2 - c
+                    if dr == -1 and dc == 0:
+                        mapping[a] = 'up'
+                    elif dr == 1 and dc == 0:
+                        mapping[a] = 'down'
+                    elif dr == 0 and dc == -1:
+                        mapping[a] = 'left'
+                    elif dr == 0 and dc == 1:
+                        mapping[a] = 'right'
+                    else:
+                        mapping[a] = 'stay'
+            if len(mapping) >= env.actions():
+                return {a: sym.get(mapping[a], "?") for a in mapping}
+        except Exception:
+            continue
+    return {0:"↑", 1:"↓", 2:"←", 3:"→", 4:"X"}
+
+def arrows_for_policy_using_map(env, pi, action_arrow_map):
+    S = env.R * env.C
+    if len(pi) > S:
+        pi = pi[:S]
+    arr = [[ " " for _ in range(env.C)] for _ in range(env.R)]
+    for s in range(len(pi)):
+        r,c = env.s_to_rc(s)
+        a = int(pi[s])
+        arr[r][c] = action_arrow_map.get(a, "?")
+    return arr
+
+class DriftModel:
+    def __init__(self, S, smooth=1e-3):
+        self.S = S
+        self.counts = np.ones((S, S)) * smooth
+        self.P = self.counts / self.counts.sum(axis=0, keepdims=True)
+        self.moves_seen = 0.0
+        self.steps_seen = 0.0
+    def record(self, old_idx, new_idx):
+        self.counts[new_idx, old_idx] += 1.0
+        self.moves_seen += 1.0
+    def update_column(self, old_idx):
+        col = self.counts[:, old_idx]
+        s = col.sum() if col.sum() > 0 else 1.0
+        self.P[:, old_idx] = col / s
+    def observe_step(self):
+        self.steps_seen += 1.0
+    def move_prob(self):
+        if self.steps_seen <= 0:
+            return 0.0
+        return float(self.moves_seen / self.steps_seen)
+    def sample_next(self, curr_idx):
+        probs = self.P[:, curr_idx].astype(float)
+        probs = probs / probs.sum()
+        return int(np.random.choice(self.S, p=probs))
+
+def sample_next(env, s, a):
+    outcomes = env.step(s, a)
+    probs = np.array([p for (_, p, _) in outcomes], dtype=float)
+    probs = probs / probs.sum()
+    idx = int(np.random.choice(len(outcomes), p=probs))
+    ns, _, r = outcomes[idx]
+    return ns, r
+
+def simulate_reward_for_cut(env, s, a, predicted_target_idx):
+    T = env.terminal_state()
+    if s == T:
+        return 0.0
+    r_agent, c_agent = env.s_to_rc(s)
+    if a in [0,1,2,3]:
+        return getattr(env.inner, "step_penalty", -0.1)
+    if a == 4:
+        at_target = (r_agent, c_agent) == env.index_to_pos(predicted_target_idx)
+        if at_target:
+            p_corr = getattr(env.inner, "p_correct_success", 0.9)
+            r_corr = getattr(env.inner, "reward_correct", 10.0)
+            r_wrong = getattr(env.inner, "reward_wrong", -5.0)
+            return p_corr * r_corr + (1.0 - p_corr) * r_wrong
+        else:
+            return getattr(env.inner, "reward_wrong", -5.0)
+    return 0.0
+
+def save_policy_frame(env, Q, fname, title="Policy", action_arrow_map=None, annot=None):
+    try:
+        S = env.R * env.C
+        V = np.max(Q, axis=1)[:S]
+        pi = np.argmax(Q, axis=1)[:S]
+        grid = V.reshape(env.R, env.C)
+        if action_arrow_map is None:
+            arrows = [["?" for _ in range(env.C)] for _ in range(env.R)]
+        else:
+            arrows = arrows_for_policy_using_map(env, pi, action_arrow_map)
+        fig, ax = plt.subplots(figsize=(6,4), dpi=150)
+        im = ax.imshow(grid)
+        fig.colorbar(im, ax=ax)
+        for r in range(env.R):
+            for c in range(env.C):
+                ax.text(c, r, arrows[r][c], ha='center', va='center', fontsize=12, weight='bold')
+                ax.text(c-0.35, r+0.25, f"{grid[r,c]:.2f}", ha='left', va='center', fontsize=7)
+        tr, tc = env.target_rc
+        ax.scatter([tc], [tr], s=160, marker="*", color="black")
+        if annot:
+            ax.text(0.02, 0.98, annot, transform=ax.transAxes, fontsize=10, verticalalignment='top', bbox=dict(facecolor='white', alpha=0.8))
+        ax.set_title(title)
+        ax.set_xlabel("Columns"); ax.set_ylabel("Rows")
+        fig.tight_layout()
+        fig.savefig(fname, dpi=150)
+        plt.close(fig)
+    except Exception as e:
+        print("save_policy_frame error:", e)
+
+OUTDIR = "dyna_drift_out"
+os.makedirs(OUTDIR, exist_ok=True)
+
+def run_dyna_with_forced_drifts(env, episodes=200, alpha=0.5, gamma=0.95, eps_start=0.3, eps_end=0.01, eps_decay_steps=150, planning_steps=25, snapshot_every=10, snapshot_episodes=None, num_forced_drifts=2, drift_window_frac=(0.25, 0.75), slow_gif_duration=2.0):
+    if snapshot_episodes is None:
+        snapshot_episodes = [97, episodes-1]
+    S = env.R * env.C
+    A = env.actions()
+    S_tot = S + 1
+    Q = np.zeros((S_tot, A))
+    model = {}
+    visited = set()
+    drift_model = DriftModel(S)
+    rewards = []
+    frames = []
+    saved_frame_paths = []
+    low = max(1, int(episodes * drift_window_frac[0]))
+    high = max(low+1, int(episodes * drift_window_frac[1]))
+    scheduled = sorted(random.sample(range(low, high+1), k=min(num_forced_drifts, max(1, high-low+1))))
+    scheduled_idx = 0
+    action_arrow_map = detect_action_arrow_mapping(env)
+    def eps_for(ep):
+        if ep >= eps_decay_steps:
+            return eps_end
+        return eps_start + (eps_end - eps_start) * (ep / max(1, eps_decay_steps))
+    for ep in range(episodes):
+        eps = eps_for(ep)
+        s = 0
+        total_r = 0.0
+        step = 0
+        do_forced_this_ep = (scheduled_idx < len(scheduled) and ep == scheduled[scheduled_idx])
+        if (ep % snapshot_every == 0):
+            fname = os.path.join(OUTDIR, f"policy_ep{ep:04d}.png")
+            annot = f"ep {ep}"
+            if env.last_drift is not None:
+                dep, dstep, old_idx, new_idx = env.last_drift
+                annot += f" | last drift: ep{dep} {old_idx}->{new_idx}"
+            save_policy_frame(env, Q, fname, title=f"Dyna forced-drifts — ep {ep}", action_arrow_map=action_arrow_map, annot=annot)
+            try:
+                frames.append(imageio.imread(fname)); saved_frame_paths.append(fname)
+            except Exception:
+                pass
+        if do_forced_this_ep:
+            fname_pre = os.path.join(OUTDIR, f"policy_ep{ep:04d}_pre_drift.png")
+            annot = f"ep {ep} PRE-DRIFT (target idx {env.get_target_idx()})"
+            save_policy_frame(env, Q, fname_pre, title=f"ep {ep} PRE-DRIFT", action_arrow_map=action_arrow_map, annot=annot)
+            try:
+                frames.append(imageio.imread(fname_pre)); saved_frame_paths.append(fname_pre)
+            except Exception:
+                pass
+        while True:
+            if random.random() < eps:
+                a = random.randrange(0, A)
+            else:
+                a = int(np.argmax(Q[s]))
+            sp, r = sample_next(env, s, a)
+            total_r += r
+            model[(s,a)] = (sp, r)
+            visited.add((s,a))
+            drift_model.observe_step()
+            if do_forced_this_ep:
+                res = env.force_drift(ep=ep, step=step)
+                if res is not None:
+                    old_t, new_t = res
+                    drift_model.record(old_t, new_t)
+                    drift_model.update_column(old_t)
+                    print(f"[DRIFT EVENT] ep {ep} step {step}: {old_t} -> {new_t}")
+                scheduled_idx += 1
+                do_forced_this_ep = False
+                fname_post = os.path.join(OUTDIR, f"policy_ep{ep:04d}_post_drift.png")
+                annot2 = f"ep {ep} POST-DRIFT: {env.last_drift[2]} -> {env.last_drift[3]}"
+                save_policy_frame(env, Q, fname_post, title=f"ep {ep} POST-DRIFT", action_arrow_map=action_arrow_map, annot=annot2)
+                try:
+                    frames.append(imageio.imread(fname_post)); saved_frame_paths.append(fname_post)
+                except Exception:
+                    pass
+            if sp == env.terminal_state():
+                Q[s,a] += alpha * (r - Q[s,a])
+            else:
+                Q[s,a] += alpha * (r + gamma * np.max(Q[sp]) - Q[s,a])
+            p_move = drift_model.move_prob()
+            curr_t = env.get_target_idx()
+            for _ in range(planning_steps):
+                if not visited:
+                    break
+                s_p, a_p = random.choice(list(visited))
+                sp_p, r_p = model[(s_p, a_p)]
+                sim_r_no = simulate_reward_for_cut(env, s_p, a_p, curr_t)
+                pred_move = drift_model.sample_next(curr_t)
+                sim_r_move = simulate_reward_for_cut(env, s_p, a_p, pred_move)
+                sim_r_expected = (1.0 - p_move) * sim_r_no + p_move * sim_r_move
+                if sp_p == env.terminal_state():
+                    Q[s_p, a_p] += alpha * (sim_r_expected - Q[s_p, a_p])
+                else:
+                    Q[s_p, a_p] += alpha * (sim_r_expected + gamma * np.max(Q[sp_p]) - Q[s_p, a_p])
+            step += 1
+            if sp == env.terminal_state():
+                break
+            s = sp
+        rewards.append(total_r)
+        if (ep in snapshot_episodes) and (ep % snapshot_every != 0):
+            annot = f"ep {ep}"
+            if env.last_drift is not None:
+                dep, dstep, old_idx, new_idx = env.last_drift
+                annot += f" | last drift: ep{dep} {old_idx}->{new_idx}"
+            fname = os.path.join(OUTDIR, f"policy_ep{ep:04d}.png")
+            save_policy_frame(env, Q, fname, title=f"Dyna forced-drifts — ep {ep}", action_arrow_map=action_arrow_map, annot=annot)
+            try:
+                frames.append(imageio.imread(fname)); saved_frame_paths.append(fname)
+            except Exception:
+                pass
+        if (ep % max(1, episodes//10) == 0):
+            print(f"Episode {ep}/{episodes}, reward={total_r:.2f}, eps={eps:.3f}, p_move_est={drift_model.move_prob():.4f}, drifts_done={env.drifts_done()}")
+    plt.figure(figsize=(7,4))
+    plt.plot(rewards, linewidth=1)
+    plt.title("Dyna (forced-drifts): Reward per episode")
+    plt.xlabel("Episode"); plt.ylabel("Reward")
+    plt.tight_layout(); plt.savefig(os.path.join(OUTDIR, "rewards.png")); plt.close()
+    gif_path = os.path.join(OUTDIR, "policy_evolution.gif")
+    mp4_path = os.path.join(OUTDIR, "policy_evolution.mp4")
+    try:
+        if frames:
+            imageio.mimsave(gif_path, frames, duration=slow_gif_duration)
+            print("Saved GIF:", gif_path)
+            try:
+                fps = 1
+                writer = imageio.get_writer(mp4_path, fps=fps)
+                for f in frames:
+                    writer.append_data(f)
+                writer.close()
+                print("Saved MP4:", mp4_path)
+            except Exception as e:
+                print("imageio MP4 failed (ffmpeg may be missing):", e)
+                try:
+                    import cv2
+                    h, w, _ = frames[0].shape
+                    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                    writer_cv = cv2.VideoWriter(mp4_path, fourcc, 1, (w, h))
+                    for f in frames:
+                        bgr = cv2.cvtColor(f, cv2.COLOR_RGB2BGR)
+                        writer_cv.write(bgr)
+                    writer_cv.release()
+                    print("Saved MP4 via OpenCV:", mp4_path)
+                except Exception as e2:
+                    print("OpenCV MP4 fallback failed:", e2)
+    except Exception as e:
+        print("Failed creating animation:", e)
+    print("Saved frames:", saved_frame_paths[:20], "...")
+    return Q, rewards
+
+def main():
+    random.seed(0); np.random.seed(0)
+    env = NewCrisprEnv(R=3, C=4, target_rc=(0,2), p_drift_per_step=0.0, max_drifts=2, seed=0, step_penalty=-0.1, reward_correct=10.0, reward_wrong=-5.0, p_correct_success=0.9, p_wrong_as_success=0.2)
+    print("Initial target index:", env.get_target_idx())
+    snapshot_episodes = [97, 199]
+    Q, rewards = run_dyna_with_forced_drifts(env, episodes=200, alpha=0.5, gamma=0.95, eps_start=0.3, eps_end=0.01, eps_decay_steps=150, planning_steps=25, snapshot_every=10, snapshot_episodes=snapshot_episodes, num_forced_drifts=2, drift_window_frac=(0.25, 0.75), slow_gif_duration=2.0)
+    print("Done. Outputs saved in folder 'dyna_drift_out'")
+
+if __name__ == "__main__":
+    main()
